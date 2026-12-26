@@ -2,41 +2,27 @@
 
 Real-time food delivery backend built on **Cloudflare Workers**, **Hono**, **SQLite-backed Durable Objects**, and **Workers AI** (`@cf/zai-org/glm-4.7-flash`).
 
-Designed for **50,000 orders/day**, sub-second queue-driven dispatch, strict zero double-assignment guarantees, live SSE & WebSocket tracking with dynamic ETA, HMAC-signed payment webhooks, and grounded AI support.
+[Live docs](https://tomato-dispatch.bhushandhale.workers.dev/docs) · [OpenAPI](https://tomato-dispatch.bhushandhale.workers.dev/openapi.json)
 
----
+The design target is 50,000 orders per city per day. The API queues ready orders for asynchronous assignment. Customers receive tracking and ETA updates over SSE or WebSocket.
+
+## Deployment test results
+
+The integration suite passed auth, idempotency, payment, AI support, tracking and lifecycle checks. The race test assigned 16 of 16 orders with no reported duplicates or capacity violations.
+
+| Orders | Riders | Restaurants | Assigned | Accepted offers marked batched | Elapsed |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 100 | 10 | 200 | 0 | 66.5 s |
+| 500 | 50 | 10 | 500 | 0 | 94.7 s |
+| 100 | 5 | 1 | 100 | 7 | 21.8 s |
+
+All runs used capacity two and waves of 25. The original simulator reported zero duplicates and capacity violations. It processed offers sequentially per rider and counted deliveries without checking HTTP responses. Simultaneous capacity enforcement, delivery totals, dispatch latency and sustained daily volume remain unverified. The updated simulator checks pickup and delivery responses and fails incomplete runs.
 
 ## Architecture
 
-```text
-                       HTTP / SSE / WebSocket Clients
-                                     │
-                     ┌───────────────┴───────────────┐
-                     │   Cloudflare Worker (Hono)    │
-                     │  • JWT Auth (HS256) + RBAC    │
-                     │  • Token-Bucket Rate Limiter  │
-                     │  • Zod Validation + Envelope  │
-                     │  • HMAC-SHA256 Webhook Guard  │
-                     │  • OpenAPI 3.1 + /docs UI     │
-                     │  • AI Support (Tool Calling)  │
-                     └──┬────────────┬────────────┬──┘
-                        │            │            │
-          ┌─────────────▼──┐   ┌─────▼────────┐  ┌▼──────────────────┐
-          │ CityDispatchDO │   │ OrderRoomDO  │  │  Workers AI       │
-          │ (SQLite, shard │   │ (per order)  │  │  glm-4.7-flash    │
-          │  per city)     │   │ • WebSocket  │  │  + grounded tool  │
-          │ • Actors/Orders│   │   Hibernation│  │    fallback       │
-          │ • Idempotency  │   │ • SSE stream │  └───────────────────┘
-          │ • Spatial Grid │   │ • Heartbeats │
-          │   + write-     │   │ • Live ETA   │
-          │   behind SQL   │   └──────────────┘
-          │ • Async Queue  │
-          │   Outbox + DO  │   Optional: Cloudflare Queue binding
-          │   Alarm Worker │   (DISPATCH_QUEUE consumer exported in src/index.ts)
-          │ • Atomic Offer │
-          │   Accept Tx    │
-          └────────────────┘
-```
+1. The Hono API routes authenticated city operations to CityDispatchDO.
+2. A Durable Object alarm drains SQLite dispatch jobs and offers orders to nearby riders. Acceptance checks order availability and rider capacity.
+3. OrderRoomDO distributes tracking events to connected customers.
 
 ### Module Layout
 - `src/index.ts` — Hono app entrypoint, CORS, structured JSON logging, rate limiter, Durable Object exports, optional Cloudflare Queue `queue()` consumer.
@@ -86,7 +72,7 @@ Interactive OpenAPI 3.1 docs are served at **`/docs`** (raw spec at **`/openapi.
    { "riders": [{ "id": "...", "token": "...", "capacity": 2 }], "restaurants": [{ "id": "...", "token": "..." }], "customers": [{ "id": "...", "token": "..." }] }
    ```
 2. **Rider offers**: `GET /api/riders/:id/offers` returns `{"offers": [{"offer_id": "...", "order_id": "...", ...}]}`.
-3. **Payment webhook**: `POST /api/payments/webhook` verified against `PAYMENT_WEBHOOK_SECRET` (`whsec_aiopen_r2_test` on deployment) using header:
+3. **Payment webhook**: `POST /api/payments/webhook` verified against `PAYMENT_WEBHOOK_SECRET` using header:
    `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`
 
 ### Realtime WebSocket Protocol
@@ -140,30 +126,39 @@ Even if the Durable Object alarm hasn't swept yet at millisecond `30,001`, the a
 
 ---
 
-## Local Development, Tests & Simulator
+## Run locally
 
-```bash
-npm install
-cp .dev.vars.example .dev.vars
+Use Node.js 22 and npm. In Windows CMD, skip the copy command if local settings already exist. On macOS or Linux use cp instead of copy.
 
-# Typecheck & unit tests
+```cmd
+npm ci
+copy .dev.vars.example .dev.vars
 npm run typecheck
 npm test
-
-# Start local Cloudflare Worker dev server
 npm run dev
-
-# Run full integration + race test suite against local or deployed URL
-BASE_URL=http://127.0.0.1:8787 WEBHOOK_SECRET=whsec_aiopen_r2_test npx tsx scripts/integration-test.ts
-
-# Run G2 simulator (200 orders, 100 moving riders pinging every 5s)
-BASE_URL=http://127.0.0.1:8787 npx tsx scripts/simulate.ts --orders 200 --riders 100
 ```
 
-## Deploying to Cloudflare Workers
+Keep the Worker running. Open a fresh CMD window in the project folder. Use the sample local key or supply WEBHOOK_SECRET matching your local PAYMENT_WEBHOOK_SECRET.
 
-```bash
+```cmd
+set "BASE_URL=http://127.0.0.1:8787"
+npx tsx scripts/integration-test.ts
+npm run simulate -- --orders 200 --riders 100
+npm run simulate -- --orders 500 --riders 50
+npm run simulate -- --orders 100 --riders 5 --restaurants 1 --capacity 2
+```
+
+These scripts seed actors and create orders. Use an isolated evaluation environment with ENABLE_EVAL_ACTORS enabled. Batching depends on timing and rider locations.
+
+## Deploy to Cloudflare
+
+Use an account with Workers AI access. Enter distinct private values at the prompts. Keep .dev.vars out of Git. Disable ENABLE_EVAL_ACTORS in wrangler.jsonc before serving real customers.
+
+```cmd
+npx wrangler login
 npx wrangler secret put JWT_SECRET
-npx wrangler secret put PAYMENT_WEBHOOK_SECRET   # whsec_aiopen_r2_test
+npx wrangler secret put PAYMENT_WEBHOOK_SECRET
 npm run deploy
 ```
+
+For remote evaluation set BASE_URL to the deployed test URL and supply WEBHOOK_SECRET through the environment using the deployed PAYMENT_WEBHOOK_SECRET value.

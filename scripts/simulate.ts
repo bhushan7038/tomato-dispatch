@@ -176,17 +176,16 @@ async function main() {
               if (r.active.size > r.capacity) capacityViolations++;
               if (off.is_batched) batchedCount++;
 
-              // Pick up & deliver promptly to free capacity
-              await api(`/api/orders/${off.order_id}/status`, {
-                method: "POST",
-                token: r.token,
-                body: JSON.stringify({ status: "PICKED_UP" })
-              });
-              await api(`/api/orders/${off.order_id}/status`, {
-                method: "POST",
-                token: r.token,
-                body: JSON.stringify({ status: "DELIVERED" })
-              });
+              for (const status of ["PICKED_UP", "DELIVERED"]) {
+                const result = await api(`/api/orders/${off.order_id}/status`, {
+                  method: "POST",
+                  token: r.token,
+                  body: JSON.stringify({ status })
+                });
+                if (result.status < 200 || result.status >= 300) {
+                  throw new Error(`Order ${off.order_id} failed ${status} (HTTP ${result.status})`);
+                }
+              }
               r.active.delete(off.order_id);
               deliveredCount++;
             }
@@ -213,7 +212,9 @@ async function main() {
   console.log(`Double assignments:   ${doubleAssignments}`);
   console.log(`Capacity violations:  ${capacityViolations}\n`);
 
-  if (doubleAssignments > 0 || capacityViolations > 0) {
+  if (createdCount !== NUM_ORDERS || riderAssignments.size !== NUM_ORDERS ||
+      deliveredCount !== NUM_ORDERS || doubleAssignments > 0 || capacityViolations > 0) {
+    console.error("Simulation failed the order count or assignment checks.");
     process.exit(1);
   }
 }
