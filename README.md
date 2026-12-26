@@ -6,7 +6,34 @@ Real-time food delivery backend built on **Cloudflare Workers**, **Hono**, **SQL
 
 The design target is 50,000 orders per city per day. The API queues ready orders for asynchronous assignment. Customers receive tracking and ETA updates over SSE or WebSocket.
 
+See the [architecture diagram and data model](ARCHITECTURE.md), [local test guide](#run-locally) and [AI usage log](#ai-usage-log).
+
+## Feature status
+
+| Area | Implementation | How to check |
+| --- | --- | --- |
+| M1–M2 | JWT roles, validation, order transitions and customer-scoped idempotency | Unit and integration suites |
+| M3–M4 | Rider grid, offline detection, SQLite job queue, expiring offers and transactional acceptance | Dispatch scoring tests, acceptance races and simulator |
+| M5 | Order snapshots, ETA, SSE and WebSocket updates | Integration suite and manual tracking below |
+| M6 | Signed mock payments and event deduplication | Integration suite checks signatures and duplicate acknowledgements |
+| M7 | Order support tools, delay classification and fallback responses | Inspect support responses and tool results for a known order |
+| G1–G2 and bonuses | Race tests, moving riders, batching, surge and rate limits | Compare simulator counters with order and offer records |
+
 ## Deployment test results
+
+### Live Cloudflare checks
+
+The [300-order benchmark](#300-order-benchmark) completed in **57.8 seconds** against the [deployed Worker](https://tomato-dispatch.bhushandhale.workers.dev). The simulator used 100 moving riders, 10 restaurants and two slots per rider.
+
+| Created | Assigned | Delivered | Double assignments observed | Capacity violations observed | Batched offers |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 300 | 300 | 300 | 0 | 0 | 0 |
+
+The simulator checked pickup and delivery responses and finished within the 120-second target. It submitted waves of 25 orders and handled each rider's offers sequentially. This run did not test simultaneous claims on a single rider's last slot or measure individual dispatch latency.
+
+The mock payment check used a fresh evaluation order. A signature made with an incorrect key returned HTTP 401 and left the order pending. Signing with the competition test key returned HTTP 200 and changed payment status to `PAID`. Replaying the same signed event returned HTTP 200 with `duplicate: true` and the original payment ID. The test order was then cancelled.
+
+### Earlier integration and simulation results
 
 The integration suite passed auth, idempotency, payment, AI support, tracking and lifecycle checks. The race test assigned 16 of 16 orders with no reported duplicates or capacity violations.
 
@@ -126,13 +153,32 @@ Even if the Durable Object alarm hasn't swept yet at millisecond `30,001`, the a
 
 ---
 
+## Test accounts and tracking
+
+Use an isolated test deployment. The [actor seeding request](#test-hooks) creates fresh accounts and returns tokens directly. There is no shared test password. For repeat logins, register an account with `POST /api/auth/register` using `name`, `role`, `email` and `password`, then send the same email and password to `POST /api/auth/login`.
+
+1. In Postman, send the actor seeding request with **No Auth**. Keep the returned tokens private. Choose a restaurant ID and a customer token from the response.
+2. Select **Authorization → Bearer Token** and paste the customer token. Send `POST /api/orders` with a unique `Idempotency-Key` header and the following JSON. Replace the restaurant ID first.
+
+   ```json
+   {
+     "restaurant_id": "REPLACE_WITH_RESTAURANT_ID",
+     "items": [{ "name": "Pizza", "price": 299, "qty": 1 }],
+     "dropoff": { "lat": 12.975, "lng": 77.602 }
+   }
+   ```
+
+3. Expect HTTP 201 and save the returned `id`. Repeat the same request with the same key. Expect HTTP 200 and the same order ID.
+4. Open the dashboard at `/` on the same deployment. Enter the order ID and the raw customer token, then select **Track**. Expect a snapshot followed by heartbeats every 15 seconds. Heartbeats confirm connectivity. A pending payment blocks restaurant acceptance.
+5. For a complete lifecycle with signed mock payments, run the integration suite below. It creates its own orders and leaves the manual order unchanged.
+
 ## Run locally
 
 Use Node.js 22 and npm. In Windows CMD, skip the copy command if local settings already exist. On macOS or Linux use cp instead of copy.
 
 ```cmd
 npm ci
-copy .dev.vars.example .dev.vars
+if not exist .dev.vars copy .dev.vars.example .dev.vars
 npm run typecheck
 npm test
 npm run dev
@@ -148,7 +194,23 @@ npm run simulate -- --orders 500 --riders 50
 npm run simulate -- --orders 100 --riders 5 --restaurants 1 --capacity 2
 ```
 
-These scripts seed actors and create orders. Use an isolated evaluation environment with ENABLE_EVAL_ACTORS enabled. Batching depends on timing and rider locations.
+These scripts seed actors and create orders. Use an isolated evaluation environment with `ENABLE_EVAL_ACTORS=true`. Run each scenario against a fresh test city or wait for earlier riders to go offline so they do not receive the new run's offers.
+
+### Reading test results
+
+- **Unit tests.** Run `npm test` without a server. Vitest runs the tests under `test/`. Run the integration script separately with the Worker running.
+- **Integration.** Check `GET /health` for `ok: true` and `eval_actors_enabled: true`. The suite should print `ALL INTEGRATION TESTS PASSED!`. It races two accepts for one offer and exercises 16 orders across 10 riders.
+- **Simulator.** Check that created, assigned and delivered counts all equal the requested order count. Double assignments and capacity violations must both be zero. A zero batch count is possible when routes or timing do not overlap.
+
+### 300-order benchmark
+
+With the same local server and CMD environment, run this scenario separately.
+
+```cmd
+npm run simulate -- --orders 300 --riders 100 --restaurants 10 --capacity 2
+```
+
+Record the elapsed seconds and all six counters. Compare elapsed time with the 120-second target manually. The script checks counts and violations but does not enforce a time limit. It creates waves of 25 orders and processes offers sequentially for each rider. A passing run alone cannot establish how simultaneous accepts for different offers on the same rider behave under the evaluator's traffic pattern.
 
 ## Deploy to Cloudflare
 
@@ -162,3 +224,16 @@ npm run deploy
 ```
 
 For remote evaluation set BASE_URL to the deployed test URL and supply WEBHOOK_SECRET through the environment using the deployed PAYMENT_WEBHOOK_SECRET value.
+
+## AI usage log
+
+This summary covers development assistance recorded in the project history. The runtime support feature is documented separately in the [architecture](ARCHITECTURE.md#location-tracking-and-support).
+
+| Stage | AI assistance | Checks and limitations |
+| --- | --- | --- |
+| Initial implementation | A coding assistant scaffolded the Worker and generated substantial portions of the API, Durable Objects, dispatch logic, support tools, dashboard and OpenAPI documentation. | The development log records TypeScript and local integration failures followed by edits and successful reruns. |
+| Tests and simulation | The assistant wrote unit tests, the integration suite and the moving-rider simulator. It adjusted rider rate limiting after testing shared-IP traffic. | The log records a local 200-order run with 100 riders. The historical results above explain limitations of the original counters. |
+| Deployment and review | Codex deployed the dashboard to Vercel with API requests routed to the Cloudflare Worker, checked public endpoints and reviewed the submission requirements. | Type checking and 10 unit tests passed during review. Endpoint availability alone does not validate concurrency or webhook configuration. |
+| Documentation | Codex drafted the architecture guide and expanded the setup, test instructions and AI disclosure using the source code and supplied development history. | Codex checked the eight table names against the schema, validated JSON examples and checked local links. |
+| Live payment verification | Codex sent invalid, valid and repeated mock payment events to the deployed Worker. | It checked the order after each request and confirmed that the repeated event preserved the payment ID. |
+| Live simulation | Codex ran the repository simulator and recorded the [Cloudflare results](#live-cloudflare-checks). | All 300 deliveries completed in 57.8 seconds. The simulator's per-rider sequencing limits what this run establishes about concurrent acceptance. |
