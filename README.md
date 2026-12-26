@@ -153,6 +153,170 @@ Even if the Durable Object alarm hasn't swept yet at millisecond `30,001`, the a
 
 ---
 
+## 🚀 Quick Start — Test Your First Order
+
+Use Postman to register a customer and restaurant, get JWTs, create an order and track it live. If you already have both accounts and the restaurant ID, start at Step 3.
+
+**Base URL**
+
+```text
+https://tomato-dispatch.bhushandhale.workers.dev
+```
+
+Append each endpoint to the base URL. In Postman, choose **Body → raw → JSON** for each request. Use **No Auth** for Steps 1–3. Replace the sample email addresses with unique test addresses and use different private passwords. The response examples show selected fields only.
+
+### Step 1 — Register a customer
+
+**POST** `/api/auth/register`
+
+```json
+{
+  "name": "Rahul Sharma",
+  "email": "rahul.test01@example.com",
+  "password": "<CUSTOMER_PASSWORD>",
+  "role": "customer"
+}
+```
+
+**Example response**
+
+```json
+{
+  "token": "<CUSTOMER_JWT>",
+  "user": {
+    "id": "<CUSTOMER_ID>",
+    "role": "customer",
+    "name": "Rahul Sharma"
+  }
+}
+```
+
+Save the complete `token` value privately as `CUSTOMER_TOKEN`.
+
+### Step 2 — Register a restaurant
+
+**POST** `/api/auth/register`
+
+```json
+{
+  "name": "Tomato Pizza House",
+  "email": "pizza.test01@example.com",
+  "password": "<RESTAURANT_PASSWORD>",
+  "role": "restaurant",
+  "lat": 18.5204,
+  "lng": 73.8567
+}
+```
+
+**Example response**
+
+```json
+{
+  "token": "<RESTAURANT_JWT>",
+  "user": {
+    "id": "<RESTAURANT_ID>",
+    "role": "restaurant"
+  }
+}
+```
+
+Save `user.id` as `RESTAURANT_ID` and `token` as `RESTAURANT_TOKEN`.
+
+### Step 3 — Generate a JWT for an existing account
+
+**POST** `/api/auth/login`
+
+Skip this step if you just registered. Otherwise, use the email and password from registration.
+
+```json
+{
+  "email": "rahul.test01@example.com",
+  "password": "<CUSTOMER_PASSWORD>"
+}
+```
+
+Copy the returned `token` as `CUSTOMER_TOKEN`. To get a restaurant JWT, repeat the request with the restaurant credentials.
+
+### Step 4 — Create an order
+
+**POST** `/api/orders`
+
+Replace the token and restaurant ID placeholders with your saved values.
+
+| Header | Value |
+| --- | --- |
+| Authorization | `Bearer <CUSTOMER_TOKEN>` |
+| Content-Type | `application/json` |
+| Idempotency-Key | `demo-order-001` |
+
+```json
+{
+  "restaurant_id": "<RESTAURANT_ID>",
+  "items": [
+    { "name": "Margherita Pizza", "price": 299, "qty": 1 },
+    { "name": "Coca Cola", "price": 60, "qty": 1 }
+  ],
+  "delivery_location": {
+    "lat": 18.5314,
+    "lng": 73.8446
+  }
+}
+```
+
+**Example response (HTTP 201)**
+
+```json
+{
+  "id": "ord_example123",
+  "status": "PLACED",
+  "payment_status": "PENDING",
+  "dispatch_status": "NOT_READY",
+  "total": 359
+}
+```
+
+Copy the actual order `id` from the response. Use a new idempotency key for each new order. Reuse the same key when retrying an identical request.
+
+### Step 5 — Track your order live
+
+Open the [Live Tracking Dashboard](https://tomato-dispatch-seven.vercel.app/) and scroll to **Live Order SSE Stream**.
+
+| Input field | Value |
+| --- | --- |
+| Order ID | The order ID returned in Step 4 |
+| JWT Bearer token | The customer's raw JWT from Step 1 or 3, without the `Bearer` prefix |
+
+Click **Track**. Keep tokens and passwords private.
+
+### Step 6 — Understand live tracking events
+
+| Event | Meaning |
+| --- | --- |
+| `snapshot` | Current order information |
+| `heartbeat` | Connection active, every 15 seconds |
+| `payment` | Payment confirmation or failure |
+| `status` | Order lifecycle update |
+| `offer` | Rider dispatch update |
+| `location` | Rider GPS location and ETA update |
+
+### Order lifecycle
+
+```text
+PLACED
+   ↓ Payment succeeds and the restaurant accepts
+ACCEPTED
+   ↓ Restaurant marks the food ready
+READY
+   ↓ Rider accepts the offer and picks up the order
+PICKED_UP
+   ↓ Rider completes delivery
+DELIVERED
+```
+
+Payment must succeed before the restaurant can accept the order. Heartbeats keep the connection active without changing order status. To simulate payment and delivery, follow the [local integration test instructions](#run-locally). The suite creates separate test orders.
+
+---
+
 ## Test accounts and tracking
 
 Use an isolated test deployment. The [actor seeding request](#test-hooks) creates fresh accounts and returns tokens directly. There is no shared test password. For repeat logins, register an account with `POST /api/auth/register` using `name`, `role`, `email` and `password`, then send the same email and password to `POST /api/auth/login`.
